@@ -1,13 +1,15 @@
 'use client';
 
 import { useState } from 'react';
-import { ChefHat, ShoppingCart, DollarSign, ArrowLeft, CheckCircle } from 'lucide-react';
-import ProduccionForm from './components/ProduccionForm';
-import VentasForm from './components/VentasForm';
-import FinanzasForm from './components/FinanzasForm';
+import { ChefHat, ShoppingCart, DollarSign, Package, Users, ArrowLeft, CheckCircle } from 'lucide-react';
+import ProduccionForm from '../components/ProduccionForm';
+import VentasForm from '../components/VentasForm';
+import FinanzasForm from '../components/FinanzasForm';
+import InventarioForm from '../components/InventarioForm';
+import PersonalForm from '../components/PersonalForm';
 
 export default function RegistroPage() {
-  const [activeTab, setActiveTab] = useState<'produccion' | 'ventas' | 'finanzas'>('produccion');
+  const [activeTab, setActiveTab] = useState<'produccion' | 'ventas' | 'finanzas' | 'inventario' | 'personal'>('produccion');
   const [successMessage, setSuccessMessage] = useState('');
 
   const handleSuccess = (message: string) => {
@@ -43,7 +45,7 @@ export default function RegistroPage() {
         )}
 
         {/* Tabs */}
-        <div className="flex gap-2 mb-6">
+        <div className="flex flex-wrap gap-2 mb-6">
           <button
             onClick={() => setActiveTab('produccion')}
             className={`flex items-center gap-2 px-4 py-3 rounded-lg font-medium transition-colors ${
@@ -77,6 +79,28 @@ export default function RegistroPage() {
             <DollarSign className="w-5 h-5" />
             Finanzas
           </button>
+          <button
+            onClick={() => setActiveTab('inventario')}
+            className={`flex items-center gap-2 px-4 py-3 rounded-lg font-medium transition-colors ${
+              activeTab === 'inventario'
+                ? 'bg-purple-500 text-white'
+                : 'bg-white text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            <Package className="w-5 h-5" />
+            Inventario
+          </button>
+          <button
+            onClick={() => setActiveTab('personal')}
+            className={`flex items-center gap-2 px-4 py-3 rounded-lg font-medium transition-colors ${
+              activeTab === 'personal'
+                ? 'bg-indigo-500 text-white'
+                : 'bg-white text-gray-700 hover:bg-gray-100'
+            }`}
+          >
+            <Users className="w-5 h-5" />
+            Personal
+          </button>
         </div>
 
         {/* Forms */}
@@ -88,6 +112,12 @@ export default function RegistroPage() {
         )}
         {activeTab === 'finanzas' && (
           <FinanzasForm onSuccess={() => handleSuccess('Datos financieros registrados exitosamente')} />
+        )}
+        {activeTab === 'inventario' && (
+          <InventarioForm />
+        )}
+        {activeTab === 'personal' && (
+          <PersonalForm />
         )}
       </main>
     </div>
