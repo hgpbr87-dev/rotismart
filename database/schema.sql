@@ -1,397 +1,623 @@
--- RotiSmart Database Schema
--- PostgreSQL - Sistema de gestión para rotisería
+-- RotoSmart Database Schema
+-- Sistema de gestión para rotisería
+-- PostgreSQL 15+
 
 -- ============================================
--- MÓDULO PRODUCCIÓN
+-- EXTENSIONES
+-- ============================================
+CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
+CREATE EXTENSION IF NOT EXISTS "pg_trgm"; -- Para búsquedas textuales
+
+-- ============================================
+-- TABLAS DE CONFIGURACIÓN
+-- ============================================
+
+-- Unidades de negocio (por si se escala a múltiples sucursales)
+CREATE TABLE sucursales (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    nombre VARCHAR(100) NOT NULL,
+    direccion TEXT,
+    telefono VARCHAR(20),
+    email VARCHAR(100),
+    activa BOOLEAN DEFAULT true,
+    config JSONB DEFAULT '{}', -- Configuración específica de la sucursal
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Productos del menú
+CREATE TABLE productos (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sucursal_id UUID REFERENCES sucursales(id),
+    codigo VARCHAR(20) UNIQUE,
+    nombre VARCHAR(100) NOT NULL,
+    categoria VARCHAR(50) NOT NULL CHECK (categoria IN ('pollo', 'combo', 'guarnicion', 'bebida', 'otro')),
+    precio_venta DECIMAL(10,2) NOT NULL,
+    costo_estimado DECIMAL(10,2),
+    es_activo BOOLEAN DEFAULT true,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Empleados
+CREATE TABLE empleados (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sucursal_id UUID REFERENCES sucursales(id),
+    nombre VARCHAR(100) NOT NULL,
+    apellido VARCHAR(100) NOT NULL,
+    dni VARCHAR(20) UNIQUE,
+    telefono VARCHAR(20),
+    email VARCHAR(100),
+    rol VARCHAR(50) NOT NULL CHECK (rol IN ('encargado', 'cocinero', 'cajero', 'repartidor', 'limpieza')),
+    sueldo_mensual DECIMAL(10,2),
+    fecha_ingreso DATE NOT NULL,
+    activo BOOLEAN DEFAULT true,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- ============================================
+-- MÓDULO 1: PRODUCCIÓN
 -- ============================================
 
 CREATE TABLE produccion_diaria (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    fecha DATE NOT NULL UNIQUE,
-    dia_semana VARCHAR(20) NOT NULL,
+    sucursal_id UUID REFERENCES sucursales(id),
+    fecha DATE NOT NULL,
+    dia_semana INTEGER NOT NULL CHECK (dia_semana BETWEEN 0 AND 6), -- 0=domingo
     
     -- Cantidades
-    pollos_preparados INTEGER NOT NULL,
-    pollos_vendidos INTEGER NOT NULL DEFAULT 0,
-    pollos_sobrantes INTEGER NOT NULL DEFAULT 0,
+    pollos_preparados INTEGER NOT NULL DEFAULT 0,
+    pollos_vendidos INTEGER DEFAULT 0,
+    pollos_sobrantes INTEGER DEFAULT 0,
     
-    -- Pesos
-    peso_crudo_total DECIMAL(10,2) NOT NULL, -- kg
-    peso_cocido_total DECIMAL(10,2) NOT NULL, -- kg
-    peso_promedio_crudo DECIMAL(6,2), -- kg por pollo
-    peso_promedio_cocido DECIMAL(6,2), -- kg por pollo
+    -- Pesos (en kg)
+    peso_crudo_total DECIMAL(8,3) DEFAULT 0, -- Peso total de pollos en crudo
+    peso_cocido_total DECIMAL(8,3) DEFAULT 0, -- Peso total después de cocción
+    peso_promedio_crudo DECIMAL(6,3) GENERATED ALWAYS AS (
+        CASE WHEN pollos_preparados > 0 THEN peso_crudo_total / pollos_preparados ELSE 0 END
+    ) STORED,
+    peso_promedio_cocido DECIMAL(6,3) GENERATED ALWAYS AS (
+        CASE WHEN pollos_preparados > 0 THEN peso_cocido_total / pollos_preparados ELSE 0 END
+    ) STORED,
     
-    -- Métricas
-    merma_kg DECIMAL(10,2),
-    merma_porcentaje DECIMAL(5,2),
-    merma_alerta BOOLEAN DEFAULT FALSE,
+    -- Métricas calculadas
+    merma_kg DECIMAL(8,3) GENERATED ALWAYS AS (peso_crudo_total - peso_cocido_total) STORED,
+    merma_porcentaje DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN peso_crudo_total > 0 
+            THEN ((peso_crudo_total - peso_cocido_total) / peso_crudo_total) * 100 
+            ELSE 0 
+        END
+    ) STORED,
     
-    -- Recursos
-    tiempo_horno_minutos INTEGER,
-    gas_consumido_estimado DECIMAL(10,2),
+    -- Horno
+    tiempo_horno_minutos INTEGER DEFAULT 0,
+    temperatura_horno DECIMAL(5,2),
+    gas_consumido_estimado DECIMAL(8,2) DEFAULT 0,
     
-    -- Timestamp
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    -- Observaciones
+    notas TEXT,
+    alerta_merma BOOLEAN GENERATED ALWAYS AS (
+        CASE WHEN (peso_crudo_total - peso_cocido_total) / NULLIF(peso_crudo_total, 0) * 100 > 32 
+            THEN true 
+            ELSE false 
+        END
+    ) STORED,
     
-    -- Constraints
-    CONSTRAINT check_merma CHECK (merma_porcentaje BETWEEN 0 AND 100),
-    CONSTRAINT check_pesos CHECK (peso_crudo_total >= peso_cocido_total)
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    
+    UNIQUE(sucursal_id, fecha)
 );
 
--- Trigger para calcular merma automáticamente
-CREATE OR REPLACE FUNCTION calcular_merma()
-RETURNS TRIGGER AS $$
-BEGIN
-    NEW.merma_kg = NEW.peso_crudo_total - NEW.peso_cocido_total;
-    NEW.merma_porcentaje = (NEW.merma_kg / NEW.peso_crudo_total) * 100;
-    NEW.merma_alerta = NEW.merma_porcentaje > 32;
-    NEW.peso_promedio_crudo = NEW.peso_crudo_total / NEW.pollos_preparados;
-    NEW.peso_promedio_cocido = NEW.peso_cocido_total / NEW.pollos_vendidos;
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER trigger_calcular_merma
-    BEFORE INSERT OR UPDATE ON produccion_diaria
-    FOR EACH ROW EXECUTE FUNCTION calcular_merma();
+-- Sugerencias de producción (generadas por IA o reglas)
+CREATE TABLE sugerencias_produccion (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sucursal_id UUID REFERENCES sucursales(id),
+    fecha_sugerencia DATE NOT NULL,
+    fecha_referencia DATE NOT NULL, -- Para qué día es la sugerencia
+    pollos_sugeridos INTEGER NOT NULL,
+    confianza DECIMAL(4,2), -- 0.00 a 1.00
+    metodo VARCHAR(20) CHECK (metodo IN ('promedio_3_dias', 'regresion', 'manual')),
+    datos_utilizados JSONB, -- Historial usado para calcular
+    aplicada BOOLEAN DEFAULT false,
+    resultado_evaluacion JSONB, -- Cuánto se vendió realmente vs sugerido
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
 
 -- ============================================
--- MÓDULO VENTAS
+-- MÓDULO 2: VENTAS
 -- ============================================
 
 CREATE TABLE ventas_diarias (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    fecha DATE NOT NULL UNIQUE,
+    sucursal_id UUID REFERENCES sucursales(id),
+    fecha DATE NOT NULL,
+    dia_semana INTEGER NOT NULL CHECK (dia_semana BETWEEN 0 AND 6),
     
-    -- Totales
-    total_ventas DECIMAL(12,2) NOT NULL,
-    total_pedidos INTEGER NOT NULL,
-    ticket_promedio DECIMAL(10,2),
-    
-    -- Por canal
+    -- Totales por canal
+    total_ventas DECIMAL(12,2) NOT NULL DEFAULT 0,
     ventas_rappi DECIMAL(12,2) DEFAULT 0,
     ventas_whatsapp DECIMAL(12,2) DEFAULT 0,
     ventas_local DECIMAL(12,2) DEFAULT 0,
+    ventas_otros DECIMAL(12,2) DEFAULT 0,
     
-    -- Porcentajes
-    porcentaje_rappi DECIMAL(5,2),
-    porcentaje_whatsapp DECIMAL(5,2),
-    porcentaje_local DECIMAL(5,2),
-    
-    -- Productos
+    -- Cantidades
+    total_pedidos INTEGER DEFAULT 0,
     combos_vendidos INTEGER DEFAULT 0,
     pollos_sueltos_vendidos INTEGER DEFAULT 0,
     guarniciones_vendidas INTEGER DEFAULT 0,
     bebidas_vendidas INTEGER DEFAULT 0,
     
-    -- Comisiones
-    comision_rappi DECIMAL(12,2),
-    comision_porcentaje DECIMAL(5,2) DEFAULT 28.0,
+    -- Métricas calculadas
+    ticket_promedio DECIMAL(10,2) GENERATED ALWAYS AS (
+        CASE WHEN total_pedidos > 0 THEN total_ventas / total_pedidos ELSE 0 END
+    ) STORED,
+    porcentaje_venta_directa DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN total_ventas > 0 THEN (ventas_whatsapp / total_ventas) * 100 ELSE 0 END
+    ) STORED,
+    porcentaje_rappi DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN total_ventas > 0 THEN (ventas_rappi / total_ventas) * 100 ELSE 0 END
+    ) STORED,
+    
+    -- Comisiones estimadas
+    comision_rappi_estimada DECIMAL(10,2) GENERATED ALWAYS AS (ventas_rappi * 0.28) STORED,
     
     -- Alertas
-    ticket_bajo_alerta BOOLEAN DEFAULT FALSE,
-    dependencia_rappi_alerta BOOLEAN DEFAULT FALSE,
+    alerta_ticket_bajo BOOLEAN GENERATED ALWAYS AS (
+        CASE WHEN total_pedidos > 0 AND (total_ventas / total_pedidos) < 25000 
+            THEN true 
+            ELSE false 
+        END
+    ) STORED,
+    alerta_dependencia_rappi BOOLEAN GENERATED ALWAYS AS (
+        CASE WHEN total_ventas > 0 AND (ventas_rappi / total_ventas) > 0.50 
+            THEN true 
+            ELSE false 
+        END
+    ) STORED,
     
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    notas TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    
+    UNIQUE(sucursal_id, fecha)
 );
 
--- Trigger para calcular métricas automáticamente
-CREATE OR REPLACE FUNCTION calcular_ventas()
-RETURNS TRIGGER AS $$
-BEGIN
-    -- Ticket promedio
-    NEW.ticket_promedio = NEW.total_ventas / NEW.total_pedidos;
-    
-    -- Porcentajes por canal
-    NEW.porcentaje_rappi = (NEW.ventas_rappi / NEW.total_ventas) * 100;
-    NEW.porcentaje_whatsapp = (NEW.ventas_whatsapp / NEW.total_ventas) * 100;
-    NEW.porcentaje_local = (NEW.ventas_local / NEW.total_ventas) * 100;
-    
-    -- Comisión Rappi
-    NEW.comision_rappi = NEW.ventas_rappi * (NEW.comision_porcentaje / 100);
-    
-    -- Alertas
-    NEW.ticket_bajo_alerta = NEW.ticket_promedio < 25000;
-    NEW.dependencia_rappi_alerta = NEW.porcentaje_rappi > 50;
-    
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER trigger_calcular_ventas
-    BEFORE INSERT OR UPDATE ON ventas_diarias
-    FOR EACH ROW EXECUTE FUNCTION calcular_ventas();
+-- Detalle de ventas por producto (opcional para análisis detallado)
+CREATE TABLE ventas_detalle (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    venta_diaria_id UUID REFERENCES ventas_diarias(id) ON DELETE CASCADE,
+    producto_id UUID REFERENCES productos(id),
+    cantidad INTEGER NOT NULL,
+    precio_unitario DECIMAL(10,2) NOT NULL,
+    total_linea DECIMAL(10,2) GENERATED ALWAYS AS (cantidad * precio_unitario) STORED,
+    canal VARCHAR(20) CHECK (canal IN ('rappi', 'whatsapp', 'local', 'otro')),
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
 
 -- ============================================
--- MÓDULO INVENTARIO
+-- MÓDULO 3: INVENTARIO
 -- ============================================
 
 CREATE TABLE inventario_semanal (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    semana_inicio DATE NOT NULL,
-    semana_fin DATE NOT NULL,
+    sucursal_id UUID REFERENCES sucursales(id),
+    semana_inicio DATE NOT NULL, -- Lunes de la semana
+    semana_numero INTEGER NOT NULL,
+    año INTEGER NOT NULL,
     
-    -- Stock
-    stock_inicial_kg DECIMAL(10,2) NOT NULL,
-    compras_semana_kg DECIMAL(10,2) NOT NULL,
-    consumo_real_kg DECIMAL(10,2) NOT NULL,
-    stock_final_kg DECIMAL(10,2) NOT NULL,
+    -- Stock de pollo
+    stock_inicial_pollo_kg DECIMAL(8,3) DEFAULT 0,
+    compras_semana_kg DECIMAL(8,3) DEFAULT 0,
+    consumo_real_kg DECIMAL(8,3) DEFAULT 0,
+    stock_final_pollo_kg DECIMAL(8,3) DEFAULT 0,
     
-    -- Control
-    consumo_teorico_kg DECIMAL(10,2),
-    diferencia_kg DECIMAL(10,2),
-    diferencia_porcentaje DECIMAL(5,2),
-    alerta_robo_perdida BOOLEAN DEFAULT FALSE,
+    -- Consumo teórico (calculado de producción)
+    consumo_teorico_kg DECIMAL(8,3) DEFAULT 0,
+    
+    -- Diferencias
+    diferencia_kg DECIMAL(8,3) GENERATED ALWAYS AS (consumo_real_kg - consumo_teorico_kg) STORED,
+    diferencia_porcentaje DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN consumo_teorico_kg > 0 
+            THEN ((consumo_real_kg - consumo_teorico_kg) / consumo_teorico_kg) * 100 
+            ELSE 0 
+        END
+    ) STORED,
+    
+    -- Alerta
+    alerta_diferencia BOOLEAN GENERATED ALWAYS AS (
+        CASE WHEN consumo_teorico_kg > 0 
+            AND ABS((consumo_real_kg - consumo_teorico_kg) / consumo_teorico_kg) > 0.05 
+            THEN true 
+            ELSE false 
+        END
+    ) STORED,
     
     -- Costos
-    costo_kg DECIMAL(10,2),
-    costo_total_semana DECIMAL(12,2),
+    costo_kilo_pollo DECIMAL(8,2) DEFAULT 0,
+    costo_total_compras DECIMAL(10,2) GENERATED ALWAYS AS (compras_semana_kg * costo_kilo_pollo) STORED,
     
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    notas TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
     
-    CONSTRAINT unique_semana UNIQUE(semana_inicio)
+    UNIQUE(sucursal_id, semana_inicio)
+);
+
+-- Proveedores
+CREATE TABLE proveedores (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sucursal_id UUID REFERENCES sucursales(id),
+    nombre VARCHAR(100) NOT NULL,
+    contacto VARCHAR(100),
+    telefono VARCHAR(20),
+    email VARCHAR(100),
+    producto_principal VARCHAR(50),
+    precio_referencia DECIMAL(8,2),
+    activo BOOLEAN DEFAULT true,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- Órdenes de compra
+CREATE TABLE ordenes_compra (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sucursal_id UUID REFERENCES sucursales(id),
+    proveedor_id UUID REFERENCES proveedores(id),
+    fecha DATE NOT NULL,
+    producto VARCHAR(50) NOT NULL,
+    cantidad_kg DECIMAL(8,3) NOT NULL,
+    precio_kg DECIMAL(8,2) NOT NULL,
+    total DECIMAL(10,2) GENERATED ALWAYS AS (cantidad_kg * precio_kg) STORED,
+    estado VARCHAR(20) DEFAULT 'pendiente' CHECK (estado IN ('pendiente', 'recibido', 'cancelado')),
+    notas TEXT,
+    created_at TIMESTAMPTZ DEFAULT NOW()
 );
 
 -- ============================================
--- MÓDULO FINANZAS
+-- MÓDULO 4: FINANZAS
 -- ============================================
 
 CREATE TABLE finanzas_diarias (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    fecha DATE NOT NULL UNIQUE,
+    sucursal_id UUID REFERENCES sucursales(id),
+    fecha DATE NOT NULL,
     
     -- Ingresos
-    ingresos_brutos DECIMAL(12,2) NOT NULL,
+    ingresos_brutos DECIMAL(12,2) DEFAULT 0,
+    ingresos_rappi DECIMAL(12,2) DEFAULT 0,
+    ingresos_directos DECIMAL(12,2) DEFAULT 0,
     
-    -- Costos
-    costo_materia_prima DECIMAL(12,2),
-    costo_gas DECIMAL(10,2),
-    costo_insumos DECIMAL(10,2),
-    costo_variable_total DECIMAL(12,2),
+    -- Costos variables
+    costo_pollo DECIMAL(10,2) DEFAULT 0,
+    costo_gas DECIMAL(10,2) DEFAULT 0,
+    costo_insumos DECIMAL(10,2) DEFAULT 0,
+    costo_comisiones DECIMAL(10,2) DEFAULT 0, -- Comisiones Rappi, etc
+    costos_variables_total DECIMAL(10,2) GENERATED ALWAYS AS (
+        costo_pollo + costo_gas + costo_insumos + costo_comisiones
+    ) STORED,
     
-    -- Comisiones
-    comision_rappi DECIMAL(12,2),
+    -- Costos fijos (distribuidos diariamente)
+    costo_alquiler DECIMAL(10,2) DEFAULT 0,
+    costo_servicios DECIMAL(10,2) DEFAULT 0,
+    costo_laboral DECIMAL(10,2) DEFAULT 0,
+    costos_fijos_total DECIMAL(10,2) GENERATED ALWAYS AS (
+        costo_alquiler + costo_servicios + costo_laboral
+    ) STORED,
     
-    -- Margenes
-    margen_bruto DECIMAL(12,2),
-    margen_bruto_porcentaje DECIMAL(5,2),
+    -- Totales
+    costos_totales DECIMAL(10,2) GENERATED ALWAYS AS (
+        costo_pollo + costo_gas + costo_insumos + costo_comisiones + 
+        costo_alquiler + costo_servicios + costo_laboral
+    ) STORED,
     
-    -- Costos fijos (proporción diaria)
-    costo_laboral DECIMAL(12,2),
-    costos_fijos DECIMAL(12,2),
+    -- Márgenes
+    margen_bruto DECIMAL(10,2) GENERATED ALWAYS AS (
+        ingresos_brutos - (costo_pollo + costo_gas + costo_insumos + costo_comisiones)
+    ) STORED,
+    margen_bruto_porcentaje DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN ingresos_brutos > 0 
+            THEN ((ingresos_brutos - (costo_pollo + costo_gas + costo_insumos + costo_comisiones)) / ingresos_brutos) * 100 
+            ELSE 0 
+        END
+    ) STORED,
     
-    -- Resultado
-    margen_neto DECIMAL(12,2),
-    margen_neto_porcentaje DECIMAL(5,2),
+    margen_neto DECIMAL(10,2) GENERATED ALWAYS AS (
+        ingresos_brutos - costos_totales
+    ) STORED,
+    margen_neto_porcentaje DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN ingresos_brutos > 0 
+            THEN ((ingresos_brutos - costos_totales) / ingresos_brutos) * 100 
+            ELSE 0 
+        END
+    ) STORED,
     
     -- KPIs
-    food_cost_porcentaje DECIMAL(5,2),
-    costo_laboral_porcentaje DECIMAL(5,2),
+    food_cost_porcentaje DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN ingresos_brutos > 0 THEN (costo_pollo / ingresos_brutos) * 100 ELSE 0 END
+    ) STORED,
+    costo_laboral_porcentaje DECIMAL(5,2) GENERATED ALWAYS AS (
+        CASE WHEN ingresos_brutos > 0 THEN (costo_laboral / ingresos_brutos) * 100 ELSE 0 END
+    ) STORED,
     
     -- Alertas
-    margen_bajo_alerta BOOLEAN DEFAULT FALSE,
-    food_cost_alto_alerta BOOLEAN DEFAULT FALSE,
+    alerta_margen_bajo BOOLEAN GENERATED ALWAYS AS (
+        CASE WHEN ingresos_brutos > 0 
+            AND ((ingresos_brutos - costos_totales) / ingresos_brutos) < 0.18 
+            THEN true 
+            ELSE false 
+        END
+    ) STORED,
     
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    
+    UNIQUE(sucursal_id, fecha)
 );
 
--- Trigger para calcular finanzas
-CREATE OR REPLACE FUNCTION calcular_finanzas()
-RETURNS TRIGGER AS $$
-BEGIN
-    -- Costo variable total
-    NEW.costo_variable_total = NEW.costo_materia_prima + NEW.costo_gas + NEW.costo_insumos;
-    
-    -- Margen bruto
-    NEW.margen_bruto = NEW.ingresos_brutos - NEW.costo_variable_total - NEW.comision_rappi;
-    NEW.margen_bruto_porcentaje = (NEW.margen_bruto / NEW.ingresos_brutos) * 100;
-    
-    -- Margen neto
-    NEW.margen_neto = NEW.margen_bruto - NEW.costo_laboral - NEW.costos_fijos;
-    NEW.margen_neto_porcentaje = (NEW.margen_neto / NEW.ingresos_brutos) * 100;
-    
-    -- Food cost
-    NEW.food_cost_porcentaje = (NEW.costo_materia_prima / NEW.ingresos_brutos) * 100;
-    
-    -- Costo laboral
-    NEW.costo_laboral_porcentaje = (NEW.costo_laboral / NEW.ingresos_brutos) * 100;
-    
-    -- Alertas
-    NEW.margen_bajo_alerta = NEW.margen_neto_porcentaje < 18;
-    NEW.food_cost_alto_alerta = NEW.food_cost_porcentaje > 40;
-    
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-CREATE TRIGGER trigger_calcular_finanzas
-    BEFORE INSERT OR UPDATE ON finanzas_diarias
-    FOR EACH ROW EXECUTE FUNCTION calcular_finanzas();
-
--- ============================================
--- MÓDULO PERSONAS
--- ============================================
-
-CREATE TABLE empleados (
+-- Configuración de costos fijos mensuales
+CREATE TABLE costos_fijos_mensuales (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    nombre VARCHAR(200) NOT NULL,
-    rol VARCHAR(100) NOT NULL, -- cocinero, ayudante, cajero
-    telefono VARCHAR(50),
-    email VARCHAR(200),
-    fecha_ingreso DATE NOT NULL,
-    costo_mensual DECIMAL(10,2),
-    activo BOOLEAN DEFAULT TRUE,
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    sucursal_id UUID REFERENCES sucursales(id),
+    año INTEGER NOT NULL,
+    mes INTEGER NOT NULL CHECK (mes BETWEEN 1 AND 12),
+    alquiler DECIMAL(10,2) DEFAULT 0,
+    servicios DECIMAL(10,2) DEFAULT 0, -- Luz, agua, gas, internet
+    sueldos_fijos DECIMAL(10,2) DEFAULT 0,
+    otros DECIMAL(10,2) DEFAULT 0,
+    total_mensual DECIMAL(10,2) GENERATED ALWAYS AS (alquiler + servicios + sueldos_fijos + otros) STORED,
+    total_diario DECIMAL(10,2) GENERATED ALWAYS AS ((alquiler + servicios + sueldos_fijos + otros) / 30) STORED,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
+    UNIQUE(sucursal_id, año, mes)
 );
 
-CREATE TABLE checklist_diario (
+-- ============================================
+-- MÓDULO 5: PERSONAS
+-- ============================================
+
+CREATE TABLE checklists_diarios (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    fecha DATE NOT NULL,
+    sucursal_id UUID REFERENCES sucursales(id),
     empleado_id UUID REFERENCES empleados(id),
+    fecha DATE NOT NULL,
+    turno VARCHAR(10) CHECK (turno IN ('mañana', 'tarde', 'noche')),
     
     -- Checklist apertura
-    llegada_puntual BOOLEAN DEFAULT FALSE,
-    horno_listo BOOLEAN DEFAULT FALSE,
-    pollos_temperatura BOOLEAN DEFAULT FALSE,
-    guarniciones_listas BOOLEAN DEFAULT FALSE,
-    banio_limpio BOOLEAN DEFAULT FALSE,
-    caja_cambio BOOLEAN DEFAULT FALSE,
+    apertura_horno_limpio BOOLEAN DEFAULT false,
+    apertura_pollo_temperatura BOOLEAN DEFAULT false,
+    apertura_guarniciones_listas BOOLEAN DEFAULT false,
+    apertura_baño_limpio BOOLEAN DEFAULT false,
+    apertura_cajon_cambio BOOLEAN DEFAULT false,
+    apertura_completo BOOLEAN GENERATED ALWAYS AS (
+        apertura_horno_limpio AND apertura_pollo_temperatura AND 
+        apertura_guarniciones_listas AND apertura_baño_limpio AND apertura_cajon_cambio
+    ) STORED,
     
     -- Checklist cierre
-    horno_apagado BOOLEAN DEFAULT FALSE,
-    sobrantes_refrigerados BOOLEAN DEFAULT FALSE,
-    caja_contada BOOLEAN DEFAULT FALSE,
-    local_limpio BOOLEAN DEFAULT FALSE,
-    puertas_cerradas BOOLEAN DEFAULT FALSE,
+    cierre_horno_apagado BOOLEAN DEFAULT false,
+    cierre_sobrantes_refrigerados BOOLEAN DEFAULT false,
+    cierre_caja_contada BOOLEAN DEFAULT false,
+    cierre_local_limpio BOOLEAN DEFAULT false,
+    cierre_puertas_cerradas BOOLEAN DEFAULT false,
+    cierre_completo BOOLEAN GENERATED ALWAYS AS (
+        cierre_horno_apagado AND cierre_sobrantes_refrigerados AND 
+        cierre_caja_contada AND cierre_local_limpio AND cierre_puertas_cerradas
+    ) STORED,
     
-    -- Métricas
+    -- Llegada
+    llegada_puntual BOOLEAN DEFAULT false,
+    hora_llegada TIME,
+    hora_esperada TIME,
+    
+    -- Errores y feedback
     errores_operativos INTEGER DEFAULT 0,
     feedback_negativo INTEGER DEFAULT 0,
+    observaciones TEXT,
     
-    -- Puntaje (auto-calculado)
-    checklist_apertura_pct DECIMAL(5,2),
-    checklist_cierre_pct DECIMAL(5,2),
-    puntaje_total INTEGER,
+    created_at TIMESTAMPTZ DEFAULT NOW(),
+    updated_at TIMESTAMPTZ DEFAULT NOW(),
     
-    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-    
-    UNIQUE(fecha, empleado_id)
+    UNIQUE(sucursal_id, empleado_id, fecha, turno)
 );
 
--- Trigger para calcular puntaje
-CREATE OR REPLACE FUNCTION calcular_puntaje_checklist()
-RETURNS TRIGGER AS $$
+-- Turnos programados
+CREATE TABLE turnos (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    sucursal_id UUID REFERENCES sucursales(id),
+    empleado_id UUID REFERENCES empleados(id),
+    fecha DATE NOT NULL,
+    hora_inicio TIME NOT NULL,
+    hora_fin TIME NOT NULL,
+    tipo_turno VARCHAR(20) CHECK (tipo_turno IN ('regular', 'extra', 'feriado')),
+    confirmado BOOLEAN DEFAULT false,
+    created_at TIMESTAMPTZ DEFAULT NOW()
+);
+
+-- ============================================
+-- VISTAS PARA ANÁLISIS
+-- ============================================
+
+-- Vista consolidada diaria
+CREATE VIEW vista_diaria_consolidada AS
+SELECT 
+    p.fecha,
+    p.sucursal_id,
+    p.dia_semana,
+    -- Producción
+    p.pollos_preparados,
+    p.pollos_vendidos,
+    p.merma_porcentaje,
+    p.alerta_merma,
+    -- Ventas
+    v.total_ventas,
+    v.ventas_rappi,
+    v.ventas_whatsapp,
+    v.ventas_local,
+    v.ticket_promedio,
+    v.total_pedidos,
+    v.alerta_ticket_bajo,
+    v.alerta_dependencia_rappi,
+    v.porcentaje_venta_directa,
+    -- Finanzas
+    f.margen_bruto_porcentaje,
+    f.margen_neto_porcentaje,
+    f.food_cost_porcentaje,
+    f.costo_laboral_porcentaje,
+    f.alerta_margen_bajo
+FROM produccion_diaria p
+LEFT JOIN ventas_diarias v ON p.sucursal_id = v.sucursal_id AND p.fecha = v.fecha
+LEFT JOIN finanzas_diarias f ON p.sucursal_id = f.sucursal_id AND p.fecha = f.fecha;
+
+-- Vista semanal resumen
+CREATE VIEW vista_semanal_resumen AS
+SELECT 
+    DATE_TRUNC('week', fecha) as semana,
+    sucursal_id,
+    COUNT(DISTINCT fecha) as dias_operativos,
+    SUM(total_ventas) as total_ventas_semana,
+    AVG(ticket_promedio) as ticket_promedio_semana,
+    AVG(merma_porcentaje) as merma_promedio,
+    AVG(margen_neto_porcentaje) as margen_promedio,
+    SUM(pollos_vendidos) as total_pollos_vendidos,
+    AVG(porcentaje_venta_directa) as venta_directa_promedio
+FROM vista_diaria_consolidada
+GROUP BY DATE_TRUNC('week', fecha), sucursal_id;
+
+-- ============================================
+-- ÍNDICES PARA PERFORMANCE
+-- ============================================
+
+CREATE INDEX idx_produccion_fecha ON produccion_diaria(sucursal_id, fecha DESC);
+CREATE INDEX idx_produccion_merma ON produccion_diaria(alerta_merma) WHERE alerta_merma = true;
+CREATE INDEX idx_ventas_fecha ON ventas_diarias(sucursal_id, fecha DESC);
+CREATE INDEX idx_ventas_ticket ON ventas_diarias(alerta_ticket_bajo) WHERE alerta_ticket_bajo = true;
+CREATE INDEX idx_finanzas_fecha ON finanzas_diarias(sucursal_id, fecha DESC);
+CREATE INDEX idx_finanzas_margen ON finanzas_diarias(alerta_margen_bajo) WHERE alerta_margen_bajo = true;
+CREATE INDEX idx_inventario_semana ON inventario_semanal(sucursal_id, semana_inicio DESC);
+
+-- ============================================
+-- FUNCIONES ÚTILES
+-- ============================================
+
+-- Función para calcular sugerencia de producción
+CREATE OR REPLACE FUNCTION calcular_sugerencia_produccion(
+    p_sucursal_id UUID,
+    p_fecha DATE
+) RETURNS INTEGER AS $$
 DECLARE
-    apertura_total INTEGER := 6;
-    cierre_total INTEGER := 5;
-    apertura_completados INTEGER;
-    cierre_completados INTEGER;
+    v_dia_semana INTEGER;
+    v_promedio DECIMAL(10,2);
+    v_sugerencia INTEGER;
 BEGIN
-    -- Contar checks de apertura
-    apertura_completados := (
-        CASE WHEN NEW.llegada_puntual THEN 1 ELSE 0 END +
-        CASE WHEN NEW.horno_listo THEN 1 ELSE 0 END +
-        CASE WHEN NEW.pollos_temperatura THEN 1 ELSE 0 END +
-        CASE WHEN NEW.guarniciones_listas THEN 1 ELSE 0 END +
-        CASE WHEN NEW.banio_limpio THEN 1 ELSE 0 END +
-        CASE WHEN NEW.caja_cambio THEN 1 ELSE 0 END
-    );
+    v_dia_semana := EXTRACT(DOW FROM p_fecha);
     
-    -- Contar checks de cierre
-    cierre_completados := (
-        CASE WHEN NEW.horno_apagado THEN 1 ELSE 0 END +
-        CASE WHEN NEW.sobrantes_refrigerados THEN 1 ELSE 0 END +
-        CASE WHEN NEW.caja_contada THEN 1 ELSE 0 END +
-        CASE WHEN NEW.local_limpio THEN 1 ELSE 0 END +
-        CASE WHEN NEW.puertas_cerradas THEN 1 ELSE 0 END
-    );
+    -- Promedio de pollos vendidos los últimos 3 días iguales
+    SELECT AVG(pollos_vendidos) INTO v_promedio
+    FROM produccion_diaria
+    WHERE sucursal_id = p_sucursal_id
+        AND dia_semana = v_dia_semana
+        AND fecha < p_fecha
+    ORDER BY fecha DESC
+    LIMIT 3;
     
-    -- Calcular porcentajes
-    NEW.checklist_apertura_pct = (apertura_completados::DECIMAL / apertura_total) * 100;
-    NEW.checklist_cierre_pct = (cierre_completados::DECIMAL / cierre_total) * 100;
+    -- Aplicar buffer del 10%
+    v_sugerencia := CEIL(COALESCE(v_promedio, 0) * 1.10)::INTEGER;
     
-    -- Puntaje total (0-100)
-    NEW.puntaje_total = ((apertura_completados + cierre_completados)::DECIMAL / 
-                        (apertura_total + cierre_total)) * 100;
-    
-    RETURN NEW;
+    RETURN v_sugerencia;
 END;
 $$ LANGUAGE plpgsql;
 
-CREATE TRIGGER trigger_calcular_puntaje
-    BEFORE INSERT OR UPDATE ON checklist_diario
-    FOR EACH ROW EXECUTE FUNCTION calcular_puntaje_checklist();
+-- Función para verificar alertas del día
+CREATE OR REPLACE FUNCTION obtener_alertas_dia(
+    p_sucursal_id UUID,
+    p_fecha DATE
+) RETURNS TABLE(
+    tipo VARCHAR(50),
+    mensaje TEXT,
+    severidad VARCHAR(20)
+) AS $$
+BEGIN
+    -- Alerta de merma
+    RETURN QUERY
+    SELECT 
+        'MERMA'::VARCHAR(50),
+        'Merma del ' || merma_porcentaje || '% supera el 32%'::TEXT,
+        'ALTA'::VARCHAR(20)
+    FROM produccion_diaria
+    WHERE sucursal_id = p_sucursal_id 
+        AND fecha = p_fecha 
+        AND alerta_merma = true;
+    
+    -- Alerta de ticket bajo
+    RETURN QUERY
+    SELECT 
+        'TICKET'::VARCHAR(50),
+        'Ticket promedio $' || ticket_promedio || ' está por debajo de $25.000'::TEXT,
+        'MEDIA'::VARCHAR(20)
+    FROM ventas_diarias
+    WHERE sucursal_id = p_sucursal_id 
+        AND fecha = p_fecha 
+        AND alerta_ticket_bajo = true;
+    
+    -- Alerta de dependencia Rappi
+    RETURN QUERY
+    SELECT 
+        'CANAL'::VARCHAR(50),
+        'El ' || porcentaje_rappi || '% de ventas proviene de Rappi (dependencia alta)'::TEXT,
+        'MEDIA'::VARCHAR(20)
+    FROM ventas_diarias
+    WHERE sucursal_id = p_sucursal_id 
+        AND fecha = p_fecha 
+        AND alerta_dependencia_rappi = true;
+    
+    -- Alerta de margen bajo
+    RETURN QUERY
+    SELECT 
+        'MARGEN'::VARCHAR(50),
+        'Margen neto del ' || margen_neto_porcentaje || '% está por debajo del 18%'::TEXT,
+        'ALTA'::VARCHAR(20)
+    FROM finanzas_diarias
+    WHERE sucursal_id = p_sucursal_id 
+        AND fecha = p_fecha 
+        AND alerta_margen_bajo = true;
+END;
+$$ LANGUAGE plpgsql;
 
 -- ============================================
--- VISTAS PARA DASHBOARD
+-- DATOS INICIALES
 -- ============================================
 
--- Vista resumen diario
-CREATE VIEW v_resumen_diario AS
-SELECT 
-    p.fecha,
-    p.dia_semana,
-    v.total_ventas,
-    v.ticket_promedio,
-    v.porcentaje_whatsapp,
-    p.merma_porcentaje,
-    p.merma_alerta,
-    f.margen_neto_porcentaje,
-    f.margen_bajo_alerta,
-    f.food_cost_porcentaje,
-    f.food_cost_alto_alerta
-FROM produccion_diaria p
-LEFT JOIN ventas_diarias v ON v.fecha = p.fecha
-LEFT JOIN finanzas_diarias f ON f.fecha = p.fecha;
+-- Insertar sucursal por defecto
+INSERT INTO sucursales (nombre, direccion, config) VALUES 
+    ('Rotisería Principal', 'Calle Principal 123', '{"horario_apertura": "10:00", "horario_cierre": "22:00"}');
 
--- Vista comparativa semanal
-CREATE VIEW v_comparativa_semanal AS
-SELECT 
-    DATE_TRUNC('week', fecha) as semana,
-    COUNT(*) as dias_operativos,
-    SUM(total_ventas) as ventas_totales,
-    AVG(ticket_promedio) as ticket_promedio,
-    AVG(merma_porcentaje) as merma_promedio,
-    AVG(margen_neto_porcentaje) as margen_promedio
-FROM v_resumen_diario
-GROUP BY DATE_TRUNC('week', fecha)
-ORDER BY semana DESC;
+-- Insertar productos de ejemplo
+INSERT INTO productos (sucursal_id, codigo, nombre, categoria, precio_venta, costo_estimado) VALUES
+    ((SELECT id FROM sucursales LIMIT 1), 'POL001', '1/2 Pollo', 'pollo', 15000, 6000),
+    ((SELECT id FROM sucursales LIMIT 1), 'POL002', 'Pollo Entero', 'pollo', 28000, 11000),
+    ((SELECT id FROM sucursales LIMIT 1), 'COM001', 'Combo Familiar', 'combo', 45000, 18000),
+    ((SELECT id FROM sucursales LIMIT 1), 'GUA001', 'Papas Fritas', 'guarnicion', 8000, 2000),
+    ((SELECT id FROM sucursales LIMIT 1), 'BEB001', 'Coca Cola 1.5L', 'bebida', 5000, 2500);
 
 -- ============================================
--- DATOS DE EJEMPLO
+-- TRIGGERS PARA ACTUALIZACIÓN AUTOMÁTICA
 -- ============================================
 
-INSERT INTO empleados (nombre, rol, fecha_ingreso, costo_mensual) VALUES
-    ('Juan Pérez', 'cocinero', '2024-01-15', 450000),
-    ('María García', 'ayudante', '2024-02-01', 350000),
-    ('Carlos López', 'cajero', '2024-01-20', 380000);
+-- Trigger para actualizar updated_at
+CREATE OR REPLACE FUNCTION update_updated_at_column()
+RETURNS TRIGGER AS $$
+BEGIN
+    NEW.updated_at = NOW();
+    RETURN NEW;
+END;
+$$ language 'plpgsql';
 
--- Insertar producción de ejemplo
-INSERT INTO produccion_diaria (
-    fecha, dia_semana, pollos_preparados, pollos_vendidos, 
-    peso_crudo_total, peso_cocido_total, tiempo_horno_minutos
-) VALUES
-    ('2026-02-20', 'jueves', 50, 48, 75.5, 52.8, 180),
-    ('2026-02-21', 'viernes', 60, 58, 90.2, 63.5, 195),
-    ('2026-02-22', 'sábado', 70, 68, 105.0, 74.2, 210);
-
--- Insertar ventas de ejemplo
-INSERT INTO ventas_diarias (
-    fecha, total_ventas, total_pedidos, 
-    ventas_rappi, ventas_whatsapp, ventas_local
-) VALUES
-    ('2026-02-20', 1450000, 52, 580000, 290000, 580000),
-    ('2026-02-21', 1890000, 63, 756000, 567000, 567000),
-    ('2026-02-22', 2200000, 71, 880000, 660000, 660000);
-
--- Insertar finanzas de ejemplo
-INSERT INTO finanzas_diarias (
-    fecha, ingresos_brutos, costo_materia_prima, costo_gas, costo_insumos,
-    comision_rappi, costo_laboral, costos_fijos
-) VALUES
-    ('2026-02-20', 1450000, 380000, 25000, 45000, 162400, 150000, 50000),
-    ('2026-02-21', 1890000, 456000, 30000, 55000, 211680, 150000, 50000),
-    ('2026-02-22', 2200000, 532000, 35000, 65000, 246400, 150000, 50000);
+CREATE TRIGGER update_produccion_updated_at BEFORE UPDATE ON produccion_diaria 
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_ventas_updated_at BEFORE UPDATE ON ventas_diarias 
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_inventario_updated_at BEFORE UPDATE ON inventario_semanal 
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_finanzas_updated_at BEFORE UPDATE ON finanzas_diarias 
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
+CREATE TRIGGER update_checklists_updated_at BEFORE UPDATE ON checklists_diarios 
+    FOR EACH ROW EXECUTE FUNCTION update_updated_at_column();
