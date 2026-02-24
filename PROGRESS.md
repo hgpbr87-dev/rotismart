@@ -1,8 +1,8 @@
 # RotoSmart - Progreso del Proyecto
 
 **Fecha última actualización**: 2026-02-24  
-**Versión actual**: 1.0.0  
-**Estado**: MVP Funcional Completo
+**Versión actual**: 1.1.0  
+**Estado**: MVP Completo - Todos los módulos funcionales
 
 ---
 
@@ -60,7 +60,9 @@ projects/rotisera/
 │       │   └── components/
 │       │       ├── ProduccionForm.tsx
 │       │       ├── VentasForm.tsx
-│       │       └── FinanzasForm.tsx
+│       │       ├── FinanzasForm.tsx
+│       │       ├── InventarioForm.tsx    ← NUEVO
+│       │       └── PersonalForm.tsx      ← NUEVO
 │       ├── Dockerfile
 │       └── package.json
 ```
@@ -85,8 +87,15 @@ projects/rotisera/
 | Página | Features | Estado |
 |--------|----------|--------|
 | **Dashboard /** | KPIs en tiempo real, gráficos, alertas, navegación | ✅ Completo |
-| **Registro /registro** | Formularios Producción, Ventas, Finanzas con validación | ✅ Completo |
+| **Registro /registro** | 5 formularios: Producción, Ventas, Finanzas, Inventario, Personal | ✅ Completo |
 | **Reportes /reportes** | Exportación CSV por rango de fechas | ✅ Completo |
+
+**Componentes creados**:
+- ✅ ProduccionForm - Control de merma y producción
+- ✅ VentasForm - Multi-canal con cálculo de ticket
+- ✅ FinanzasForm - Métricas financieras en tiempo real
+- ✅ InventarioForm - Control semanal con alertas de diferencia
+- ✅ PersonalForm - Empleados y checklists diarios
 
 ### Base de Datos (PostgreSQL)
 
