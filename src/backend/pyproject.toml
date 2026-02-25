@@ -1,5 +1,9 @@
-# FastAPI Backend for RotoSmart
-# Python 3.11+
+[tool.poetry]
+name = "rotismart-backend"
+version = "1.0.0"
+description = "Backend API for RotoSmart - Sistema de gestión para rotiserías"
+authors = ["RotoSmart Team"]
+readme = "README.md"
 
 [tool.poetry.dependencies]
 python = "^3.11"

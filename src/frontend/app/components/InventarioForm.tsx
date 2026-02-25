@@ -13,6 +13,7 @@ interface InventarioData {
   consumo_teorico_kg: number;
   costo_kilo_pollo: number;
   notas?: string;
+  diferencia_porcentaje?: number;
 }
 
 export default function InventarioForm() {
@@ -220,7 +221,7 @@ export default function InventarioForm() {
             {Math.abs(parseFloat(calcularDiferencia())) > 5 && (
               <p className="text-xs text-red-600 mt-1 flex items-center gap-1">
                 <AlertTriangle className="w-3 h-3" />
-                Diferencia > 5% - Investigar
+                Diferencia &gt; 5% - Investigar
               </p>
             )}
           </div>
@@ -270,10 +271,10 @@ export default function InventarioForm() {
                     <td className="px-3 py-2 text-right">{reg.compras_semana_kg} kg</td>
                     <td className="px-3 py-2 text-right">{reg.consumo_real_kg} kg</td>
                     <td className={`px-3 py-2 text-right font-medium ${
-                      Math.abs(parseFloat(reg.diferencia_porcentaje || 0)) > 5 
+                      Math.abs(reg.diferencia_porcentaje || 0) > 5 
                         ? 'text-red-600' : 'text-green-600'
                     }`}>
-                      {parseFloat(reg.diferencia_porcentaje || 0).toFixed(1)}%
+                      {(reg.diferencia_porcentaje || 0).toFixed(1)}%
                     </td>
                   </tr>
                 ))}
